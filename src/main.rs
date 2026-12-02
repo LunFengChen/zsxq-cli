@@ -7,7 +7,6 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use serde_json::{json, Value};
 use std::io::Write;
-use std::path::PathBuf;
 
 use client::ZsxqClient;
 use fmt::{rich_to_md, rich_to_plain};
@@ -417,6 +416,33 @@ fn body_of(t: &Value) -> Value {
         .unwrap_or_else(|| t.clone())
 }
 
+/// topic JSON → group_id（尽量从 topic.group 取，无则顶层 group_id 兜底）
+fn group_id_of(t: &Value) -> Option<String> {
+    t.get("group")
+        .and_then(|g| g.get("group_id"))
+        .or_else(|| t.get("group_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .map(|i| i.to_string())
+                .or_else(|| v.as_str().map(|s| s.to_string()))
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// 主题分享链接：有 group_id 用 /group/{gid}/topic/{tid}，否则 dweb2 单主题页兜底
+fn topic_url(t: &Value, gid_hint: Option<&str>) -> String {
+    let tid = t.get("topic_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    match group_id_of(t).or_else(|| gid_hint.map(|s| s.to_string())) {
+        Some(gid) => format!("https://wx.zsxq.com/group/{}/topic/{}", gid, tid),
+        None => format!("https://wx.zsxq.com/dweb2/index/topic_detail/{}", tid),
+    }
+}
+
+/// 星球分享链接
+fn group_url(gid: &str) -> String {
+    format!("https://wx.zsxq.com/group/{}", gid)
+}
+
 fn brief(t: &Value) -> String {
     let body = body_of(t);
     let title = {
@@ -429,22 +455,20 @@ fn brief(t: &Value) -> String {
     };
     let stats = |k: &str| t.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
     format!(
-        "{}\t{}\t{}\t赞{} 评{}",
+        "{}\t{}\t{}\t赞{} 评{}\t{}",
         t.get("topic_id").and_then(|v| v.as_i64()).unwrap_or(0),
         t.get("create_time")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .get(..16)
             .unwrap_or(""),
-        title
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(60)
-            .collect::<String>(),
+        fmt::truncate_w(
+            title.lines().next().unwrap_or(""),
+            56
+        ),
         stats("likes_count"),
         stats("comments_count"),
+        topic_url(t, None),
     )
 }
 
@@ -470,13 +494,26 @@ fn print_comment(cm: &Value, indent: &str) {
 }
 
 /// 列表输出：--json 时输出整个 JSON 数组（可被下游 parse），否则逐行格式化。
+/// 文本行若以 \t 分列则渲染成等宽表格（数值列自动右对齐）。
 fn out_list(items: &[Value], json: bool, f: impl Fn(&Value) -> String) {
     if json {
         println!("{}", jv(&json!(items)));
-    } else {
-        for i in items {
-            println!("{}", f(i));
+        return;
+    }
+    let lines: Vec<String> = items.iter().map(|i| f(i)).collect();
+    if !lines.is_empty() && lines.iter().all(|l| l.contains('\t')) {
+        let rows: Vec<Vec<String>> = lines
+            .iter()
+            .map(|l| l.split('\t').map(|s| s.to_string()).collect())
+            .collect();
+        let t = fmt::table_rows(&rows);
+        if !t.is_empty() {
+            println!("{}", t);
+            return;
         }
+    }
+    for l in lines {
+        println!("{}", l);
     }
 }
 
@@ -549,7 +586,7 @@ fn main() -> Result<()> {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 println!(
-                    "{}  {}  (编号{})\n星主: {}\n创建: {}\n成员: {}  主题: {}  精华: {}  问答: {}  作业: {}\n\n{}",
+                    "{}  {}  (编号{})\n星主: {}\n链接: {}\n创建: {}\n成员: {}  主题: {}  精华: {}  问答: {}  作业: {}\n\n{}",
                     g.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0),
                     g.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                     g.get("number").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -557,6 +594,7 @@ fn main() -> Result<()> {
                         .and_then(|o| o.get("name"))
                         .and_then(|v| v.as_str())
                         .unwrap_or(""),
+                    group_url(&gid),
                     g.get("create_time")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
@@ -591,11 +629,13 @@ fn main() -> Result<()> {
                     .and_then(|m| m.get("count"))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
+                let gid = g.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
                 format!(
-                    "{}\t{}\t{}人",
-                    g.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "{}\t{}\t{}人\t{}",
+                    gid,
                     g.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                    members
+                    members,
+                    group_url(&gid.to_string())
                 )
             });
         }
@@ -631,8 +671,9 @@ fn main() -> Result<()> {
                 println!("# {}\n", title);
                 let st = |k: &str| t.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
                 println!(
-                    "- tid: `{}`\n- 作者: {}\n- 时间: {}\n- 类型: {}\n- 赞: {}  评论: {}  阅读: {}  读者: {}  赞赏: {}\n\n---\n",
+                    "- tid: `{}`\n- 链接: {}\n- 作者: {}\n- 时间: {}\n- 类型: {}\n- 赞: {}  评论: {}  阅读: {}  读者: {}  赞赏: {}\n\n---\n",
                     tid,
+                    topic_url(&t, None),
                     body.get("owner")
                         .and_then(|o| o.get("name"))
                         .and_then(|v| v.as_str())
@@ -718,10 +759,19 @@ fn main() -> Result<()> {
         }
         Cmd::Search { keyword, gid, .. } => {
             let items = c.search(&keyword, if gid.is_empty() { None } else { Some(&gid) })?;
-            let topics: Vec<Value> = items
+            let mut topics: Vec<Value> = items
                 .iter()
                 .map(|it| it.get("topic").cloned().unwrap_or(it.clone()))
                 .collect();
+            // 星球内搜索的返回不带 group，注入 gid 让链接落成 /group/{gid}/topic/{tid}
+            // 仅限展示路径，--json 保持原始返回
+            if !cli.json && !gid.is_empty() {
+                for t in &mut topics {
+                    if t.get("group").is_none() {
+                        t["group"] = json!({ "group_id": gid });
+                    }
+                }
+            }
             out_list(&topics, cli.json, brief);
         }
         Cmd::Digests { gid, kw, pages, .. } => {
@@ -805,8 +855,7 @@ fn main() -> Result<()> {
             });
         }
         Cmd::Download { fid, dest, .. } => {
-            let dest = PathBuf::from(dest.unwrap_or_else(|| fid.clone()));
-            let n = c.download(&fid, &dest)?;
+            let (dest, n) = c.download(&fid, dest)?;
             println!("{} ({}B)", dest.display(), n);
         }
         Cmd::Like { tid, .. } => {
@@ -848,8 +897,7 @@ fn main() -> Result<()> {
             gid, text, title, ..
         } => {
             let t = c.post_topic(&gid, &text, title.as_deref())?;
-            let tid = t.get("topic_id").and_then(|v| v.as_i64()).unwrap_or(0);
-            println!("已发布 topic_id={}", tid);
+            println!("已发布 {}", topic_url(&t, Some(&gid)));
         }
         Cmd::Unpost { tid, .. } => {
             c.del_topic(&tid)?;

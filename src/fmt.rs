@@ -306,3 +306,99 @@ mod tests {
         assert_eq!(article_html_to_md("<p>no editor</p>"), "");
     }
 }
+
+// ==================== 表格 / 显示宽度 ====================
+
+/// 字符串显示宽度（CJK/全角=2）。
+pub fn disp_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// 按显示宽度截断：超出 maxw 列时保留前缀加 '…'（多字节安全）。
+pub fn truncate_w(s: &str, maxw: usize) -> String {
+    if disp_width(s) <= maxw {
+        return s.to_string();
+    }
+    let budget = maxw.saturating_sub(1);
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > budget {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Right,
+}
+
+/// 无表头等宽表格：数值列（全部单元格为数字/数字+单位）自动右对齐，其余左对齐。
+/// 单元格换行压成空格。返回不含末尾换行的多行字符串。
+pub fn table_rows(rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let ncol = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if ncol == 0 {
+        return String::new();
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            (0..ncol)
+                .map(|i| r.get(i).cloned().unwrap_or_default().replace('\n', " "))
+                .collect()
+        })
+        .collect();
+    let mut w = vec![0usize; ncol];
+    for r in &cells {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(disp_width(c));
+        }
+    }
+    // 数值列判定：所有非空单元格只含 数字/.,/空白/元/K/M
+    let numeric = |i: usize| -> bool {
+        let mut any = false;
+        for r in &cells {
+            let c = r[i].trim();
+            if c.is_empty() {
+                continue;
+            }
+            any = true;
+            if !c.chars().all(|ch| ch.is_ascii_digit() || ".,元KMKB".contains(ch) || ch.is_whitespace()) {
+                return false;
+            }
+        }
+        any
+    };
+    let aligns: Vec<Align> = (0..ncol)
+        .map(|i| if numeric(i) { Align::Right } else { Align::Left })
+        .collect();
+    cells
+        .iter()
+        .map(|r| {
+            (0..ncol)
+                .map(|i| {
+                    let c = &r[i];
+                    let p = w[i].saturating_sub(disp_width(c));
+                    match aligns[i] {
+                        Align::Right => format!("{}{}", " ".repeat(p), c),
+                        Align::Left => format!("{}{}", c, " ".repeat(p)),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

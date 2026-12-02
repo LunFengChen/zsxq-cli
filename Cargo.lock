@@ -2007,5 +2007,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "unicode-width",
  "uuid",
 ]

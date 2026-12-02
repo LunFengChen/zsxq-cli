@@ -11,7 +11,7 @@ use reqwest::header::{HeaderMap, HeaderValue, COOKIE};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fmt::{article_html_to_md, rich_to_md};
@@ -483,13 +483,23 @@ impl ZsxqClient {
             .context("download_url 为空")
     }
 
-    pub fn download(&self, fid: &str, dest: &Path) -> Result<u64> {
+    /// 下载附件。dest 缺省时用真文件名：download_url 的 attname 参数优先，
+    /// CDN 响应 Content-Disposition 兜底，再不行退回 file_id。
+    pub fn download(&self, fid: &str, dest: Option<String>) -> Result<(PathBuf, u64)> {
         let url = self.file_download_url(fid)?;
+        let mut name = url_attname(&url);
         let mut r = self.http.get(&url).send()?.error_for_status()?;
-        let mut f = std::fs::File::create(dest)?;
+        if name.is_none() {
+            name = content_disposition_name(&r);
+        }
+        let dest = dest
+            .map(PathBuf::from)
+            .or_else(|| name.map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(fid));
+        let mut f = std::fs::File::create(&dest)?;
         r.copy_to(&mut f)?;
         f.flush()?;
-        Ok(dest.metadata()?.len())
+        Ok((dest.clone(), f.metadata()?.len()))
     }
 
     // ---------- 长文章 ----------
@@ -550,4 +560,50 @@ fn err_msg(d: &Value) -> String {
 
 fn urlenc(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// 附件名清洗：剥路径分隔符，防空名与目录穿越。
+fn sanitize_name(s: String) -> Option<String> {
+    let n = s.rsplit(['/', '\\']).next().unwrap_or("").trim().to_string();
+    if n.is_empty() {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// 下载链接 query 里的 attname=<percent 编码文件名>。
+fn url_attname(url: &str) -> Option<String> {
+    let q = url.split('?').nth(1)?;
+    for kv in q.split('&') {
+        if let Some(v) = kv.strip_prefix("attname=") {
+            return percent_encoding::percent_decode_str(v)
+                .decode_utf8()
+                .ok()
+                .map(|s| sanitize_name(s.to_string()))
+                .flatten();
+        }
+    }
+    None
+}
+
+/// Content-Disposition: filename*=utf-8''<enc> 优先，filename="..." 兜底。
+fn content_disposition_name(r: &reqwest::blocking::Response) -> Option<String> {
+    let cd = r.headers().get("content-disposition")?.to_str().ok()?;
+    if let Some(rest) = cd.split("filename*=").nth(1) {
+        let v = rest.trim().trim_end_matches(';').trim_matches('"');
+        let v = v
+            .strip_prefix("utf-8''")
+            .or_else(|| v.strip_prefix("UTF-8''"))
+            .unwrap_or(v);
+        return percent_encoding::percent_decode_str(v)
+            .decode_utf8()
+            .ok()
+            .map(|s| sanitize_name(s.to_string()))
+            .flatten();
+    }
+    cd.split("filename=")
+        .nth(1)
+        .map(|v| v.trim().trim_end_matches(';').trim_matches('"').to_string())
+        .and_then(sanitize_name)
 }
