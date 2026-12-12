@@ -125,6 +125,23 @@ pub fn list() -> (Vec<String>, Option<String>) {
     (names, st.active)
 }
 
+/// 所有账号：(name, account)，激活账号排首位，其余按名字排序。
+pub fn all() -> Vec<(String, Account)> {
+    let st = load_store();
+    let mut names: Vec<String> = st.accounts.keys().cloned().collect();
+    names.sort();
+    if let Some(active) = st.active.as_deref() {
+        if let Some(pos) = names.iter().position(|n| n == active) {
+            let name = names.remove(pos);
+            names.insert(0, name);
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|n| st.accounts.get(&n).cloned().map(|a| (n, a)))
+        .collect()
+}
+
 /// 切换激活账号。
 pub fn set_active(name: &str) -> Result<()> {
     let mut st = load_store();

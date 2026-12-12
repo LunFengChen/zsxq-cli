@@ -564,7 +564,12 @@ fn urlenc(s: &str) -> String {
 
 /// 附件名清洗：剥路径分隔符，防空名与目录穿越。
 fn sanitize_name(s: String) -> Option<String> {
-    let n = s.rsplit(['/', '\\']).next().unwrap_or("").trim().to_string();
+    let n = s
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if n.is_empty() {
         None
     } else {

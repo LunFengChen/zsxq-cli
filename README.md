@@ -30,6 +30,7 @@ zsxq -a work groups             # 临时用 work 账号跑一条命令
 ```
 
 账号存于 `~/.config/zsxq/accounts.json`（0600），每个账号有独立 token + 设备指纹。
+`search` 默认聚合所有已登录账号并按 topic_id 去重；其他命令默认用激活账号，`-a <名字>` 可覆盖。
 
 cookie 获取：浏览器登录 `wx.zsxq.com` → F12 → Application → Cookies →
 复制 `zsxq_access_token` 的值，或整串 cookie 直接粘进来（自动提取）。
@@ -46,7 +47,7 @@ zsxq topic <tid>                   # 帖子全文（markdown，长文章自动�
 zsxq comments <tid> -n 50          # 评论（含点赞数、二级回复）
 zsxq likes <tid>                   # 点赞名单
 zsxq rewards <tid>                 # 赞赏名单
-zsxq search "关键词" [--gid <gid>]  # 全局/星球内搜索
+zsxq search "关键词" [--gid <gid>]  # 默认聚合所有账号并去重；-a 限定账号
 zsxq digests <gid> [--kw 词]       # 精华
 zsxq columns <gid>                 # 专栏（星主分类）
 zsxq column-topics <gid> <cid>     # 专栏下全部主题

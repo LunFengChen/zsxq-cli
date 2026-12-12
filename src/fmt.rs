@@ -373,14 +373,23 @@ pub fn table_rows(rows: &[Vec<String>]) -> String {
                 continue;
             }
             any = true;
-            if !c.chars().all(|ch| ch.is_ascii_digit() || ".,元KMKB".contains(ch) || ch.is_whitespace()) {
+            if !c
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ".,元KMKB".contains(ch) || ch.is_whitespace())
+            {
                 return false;
             }
         }
         any
     };
     let aligns: Vec<Align> = (0..ncol)
-        .map(|i| if numeric(i) { Align::Right } else { Align::Left })
+        .map(|i| {
+            if numeric(i) {
+                Align::Right
+            } else {
+                Align::Left
+            }
+        })
         .collect();
     cells
         .iter()

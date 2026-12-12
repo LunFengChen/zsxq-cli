@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::Write;
 
 use client::ZsxqClient;
@@ -41,7 +42,7 @@ struct Cli {
     /// 原始 JSON 输出
     #[arg(long, global = true)]
     json: bool,
-    /// 指定账号（多 cookie 场景，默认用激活账号）
+    /// 指定账号（search 默认聚合所有账号，其余命令默认用激活账号）
     #[arg(
         short = 'a',
         long,
@@ -129,6 +130,9 @@ enum Cmd {
         /// 页数（每页20条）
         #[arg(short = 'n', long, default_value_t = 2)]
         pages: u32,
+        /// 断点续爬：从某个 create_time 之前开始（原样传给 API）
+        #[arg(long = "end-time", value_name = "CREATE_TIME")]
+        end_time: Option<String>,
         #[command(flatten)]
         _help: HelpFlag,
     },
@@ -137,6 +141,9 @@ enum Cmd {
     Topic {
         /// 主题 ID
         tid: String,
+        /// 与 --json 搭配：附带 full_text 字段（长文章自动拉全文）
+        #[arg(long)]
+        full_text: bool,
         #[command(flatten)]
         _help: HelpFlag,
     },
@@ -173,7 +180,7 @@ enum Cmd {
         #[command(flatten)]
         _help: HelpFlag,
     },
-    /// 搜索主题（默认全局，--gid 星球内）
+    /// 搜索主题（默认聚合所有账号并去重；--gid 星球内，--account 限定账号）
     #[command(help_template = HELP_TPL, disable_help_flag = true, next_help_heading = "参数")]
     Search {
         /// 关键词
@@ -443,6 +450,15 @@ fn group_url(gid: &str) -> String {
     format!("https://wx.zsxq.com/group/{}", gid)
 }
 
+/// 搜索去重键：优先 topic_id（字符串/数字统一成文本），缺失时退回整条 JSON。
+fn topic_key(t: &Value) -> String {
+    match t.get("topic_id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => serde_json::to_string(t).unwrap_or_default(),
+    }
+}
+
 fn brief(t: &Value) -> String {
     let body = body_of(t);
     let title = {
@@ -462,10 +478,7 @@ fn brief(t: &Value) -> String {
             .unwrap_or("")
             .get(..16)
             .unwrap_or(""),
-        fmt::truncate_w(
-            title.lines().next().unwrap_or(""),
-            56
-        ),
+        fmt::truncate_w(title.lines().next().unwrap_or(""), 56),
         stats("likes_count"),
         stats("comments_count"),
         topic_url(t, None),
@@ -640,9 +653,13 @@ fn main() -> Result<()> {
             });
         }
         Cmd::Topics {
-            gid, scope, pages, ..
+            gid,
+            scope,
+            pages,
+            end_time,
+            ..
         } => {
-            let mut end: Option<String> = None;
+            let mut end: Option<String> = end_time;
             let mut all: Vec<Value> = Vec::new();
             for _ in 0..pages {
                 let items = c.topics_page(&gid, &scope, 20, end.as_deref())?;
@@ -658,12 +675,15 @@ fn main() -> Result<()> {
             }
             out_list(&all, cli.json, brief);
         }
-        Cmd::Topic { tid, .. } => {
-            let t = c.topic(&tid)?;
+        Cmd::Topic { tid, full_text, .. } => {
+            let mut t = c.topic(&tid)?;
             if t.is_null() {
                 anyhow::bail!("主题不存在或无权限");
             }
             if cli.json {
+                if full_text {
+                    t["_full_text"] = json!(c.topic_full_text(&t));
+                }
                 println!("{}", jv(&t));
             } else {
                 let body = body_of(&t);
@@ -758,11 +778,56 @@ fn main() -> Result<()> {
             });
         }
         Cmd::Search { keyword, gid, .. } => {
-            let items = c.search(&keyword, if gid.is_empty() { None } else { Some(&gid) })?;
-            let mut topics: Vec<Value> = items
-                .iter()
-                .map(|it| it.get("topic").cloned().unwrap_or(it.clone()))
-                .collect();
+            let gid_opt = if gid.is_empty() {
+                None
+            } else {
+                Some(gid.as_str())
+            };
+            let accounts = match cli.account.as_deref() {
+                Some(name) => match auth::account(name) {
+                    Some(acc) => vec![(name.to_string(), acc)],
+                    None => anyhow::bail!("账号 '{}' 不存在，`zsxq auth list` 查看", name),
+                },
+                None => auth::all(),
+            };
+            if accounts.is_empty() {
+                anyhow::bail!("未登录：`zsxq auth login` 粘贴 cookie/token");
+            }
+
+            let mut topics: Vec<Value> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut errors: Vec<String> = Vec::new();
+
+            for (name, acc) in accounts {
+                let client = match ZsxqClient::new(&acc.token, &acc.aduid) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errors.push(format!("{}: {}", name, e));
+                        continue;
+                    }
+                };
+                match client.search(&keyword, gid_opt) {
+                    Ok(items) => {
+                        for it in items {
+                            let t = it.get("topic").cloned().unwrap_or_else(|| it.clone());
+                            if seen.insert(topic_key(&t)) {
+                                topics.push(t);
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {}", name, e)),
+                }
+            }
+
+            if !errors.is_empty() {
+                for e in &errors {
+                    eprintln!("[warn] 账号搜索失败：{}", e);
+                }
+            }
+            if topics.is_empty() && !errors.is_empty() {
+                anyhow::bail!("所有账号搜索失败：\n{}", errors.join("\n"));
+            }
+
             // 星球内搜索的返回不带 group，注入 gid 让链接落成 /group/{gid}/topic/{tid}
             // 仅限展示路径，--json 保持原始返回
             if !cli.json && !gid.is_empty() {
